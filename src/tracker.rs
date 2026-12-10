@@ -63,12 +63,12 @@ pub struct TrackerState {
 pub type Shared = Arc<Mutex<TrackerState>>;
 
 /// `full_frames`: always decode the whole camera image (the mesh view shows all of it);
-/// otherwise only the face and a margin while it is tracked.
-pub fn spawn(camera: u32, full_frames: bool) -> Shared {
+/// otherwise only the face and a margin while it is tracked. `low_res`: see `mode_rank`.
+pub fn spawn(camera: u32, full_frames: bool, long_exposure: bool, low_res: bool) -> Shared {
     let shared: Shared = Arc::new(Mutex::new(TrackerState { status: "Kamera wird geöffnet …".into(), ..Default::default() }));
     let s = shared.clone();
     std::thread::spawn(move || {
-        if let Err(e) = run(camera, full_frames, &s) {
+        if let Err(e) = run(camera, full_frames, long_exposure, low_res, &s) {
             let mut st = s.lock().unwrap();
             st.status = e;
             st.error = true;
@@ -104,7 +104,7 @@ struct Wants {
     region: Option<[f32; 4]>,
 }
 
-fn run(camera: u32, full_frames: bool, shared: &Shared) -> Result<(), String> {
+fn run(camera: u32, full_frames: bool, long_exposure: bool, low_res: bool, shared: &Shared) -> Result<(), String> {
     // Capture + decode on their own thread into a "newest frame" slot, so inference always
     // works on the freshest frame and the camera never waits on it (no stale queue, ~2x fps).
     let slot: Arc<(Mutex<Option<Result<Frame, String>>>, std::sync::Condvar)> = Default::default();
@@ -117,7 +117,7 @@ fn run(camera: u32, full_frames: bool, shared: &Shared) -> Result<(), String> {
             writer.1.notify_one();
         };
         if let Some(dir) = std::env::var_os("AVATAR_REPLAY") {
-            return replay(dir.into(), publish);
+            return replay(dir.into(), &wanted, full_frames, publish);
         }
         let record = std::env::var_os("AVATAR_RECORD").map(|dir| recorder(dir.into()));
         let start = std::time::Instant::now();
@@ -125,7 +125,7 @@ fn run(camera: u32, full_frames: bool, shared: &Shared) -> Result<(), String> {
         // again) the new tracker waits here until the old one has let go of its camera.
         static IN_USE: Mutex<()> = Mutex::new(());
         let _in_use = IN_USE.lock().unwrap_or_else(|e| e.into_inner());
-        match open_camera(camera) {
+        match open_camera(camera, long_exposure, low_res) {
             Ok(mut cam) => {
                 let (mut decoded, mut damaged) = (std::time::Instant::now() - SEARCH_IDLE, 0);
                 loop {
@@ -326,7 +326,9 @@ fn recorder(dir: std::path::PathBuf) -> std::sync::mpsc::SyncSender<(u128, Frame
 }
 
 /// Plays a `AVATAR_RECORD` directory back in real time instead of the camera, then stops.
-fn replay(dir: std::path::PathBuf, publish: impl Fn(Result<Frame, String>)) {
+/// Costs what the camera costs: decoded the same way (only the wanted region), and a frame this
+/// machine is too late for is dropped, as the camera's would be.
+fn replay(dir: std::path::PathBuf, wanted: &Mutex<Wants>, full_frames: bool, publish: impl Fn(Result<Frame, String>)) {
     let mut files: Vec<(u64, std::path::PathBuf)> = std::fs::read_dir(&dir)
         .into_iter()
         .flatten()
@@ -336,21 +338,35 @@ fn replay(dir: std::path::PathBuf, publish: impl Fn(Result<Frame, String>)) {
     files.sort();
     let start = std::time::Instant::now();
     for (ms, path) in files {
-        let Ok(img) = image::open(&path) else { continue };
-        let img = img.to_rgb8();
-        std::thread::sleep(std::time::Duration::from_millis(ms).saturating_sub(start.elapsed()));
-        publish(Ok(Frame { w: img.width(), h: img.height(), rgb: img.into_raw() }));
+        let due = std::time::Duration::from_millis(ms);
+        if start.elapsed() > due + std::time::Duration::from_millis(50) {
+            continue;
+        }
+        let Ok(data) = std::fs::read(&path) else { continue };
+        std::thread::sleep(due.saturating_sub(start.elapsed()));
+        let region = wanted.lock().unwrap().region.filter(|_| !full_frames);
+        let Ok((w, h, rgb)) = crate::jpeg::decode(&data, region) else { continue };
+        publish(Ok(Frame { w, h, rgb }));
     }
     publish(Err("Wiedergabe beendet".into()));
 }
 
-fn open_camera(camera: u32) -> Result<nokhwa::Camera, String> {
+/// Sort key of a camera mode, the smallest wins: most pixels up to 1080p among modes that hold
+/// >= 25 fps. The eyes are cut from a ~50 px patch, so every extra pixel there is visible
+/// sharpness; plain "highest resolution" picks multi-megapixel modes that crawl at a few fps.
+/// `low_res` (panel switch) stops at 720p: decoding costs about half, eyes and mouth get softer.
+/// It is there to save CPU, so it also takes the lowest rate that holds 25 fps (a 720p60 mode
+/// would double the tracking work instead).
+fn mode_rank(w: u32, h: u32, fps: u32, low_res: bool) -> (bool, bool, i64, i64) {
+    let pixels = w as i64 * h as i64;
+    let cap = if low_res { 1280 * 720 } else { 1920 * 1080 };
+    (fps < 25, pixels > cap, -pixels, if low_res { fps as i64 } else { -(fps as i64) })
+}
+
+fn open_camera(camera: u32, long_exposure: bool, low_res: bool) -> Result<nokhwa::Camera, String> {
     use nokhwa::pixel_format::RgbFormat;
     use nokhwa::utils::{CameraIndex, RequestedFormat, RequestedFormatType};
 
-    // Most pixels up to 1080p among modes that hold >= 25 fps: the eyes are cut from a
-    // ~50 px patch, so every extra pixel there is visible sharpness. Plain "highest
-    // resolution" picks multi-megapixel modes that crawl at a few fps.
     let any = RequestedFormat::new::<RgbFormat>(RequestedFormatType::None);
     let mut cam = nokhwa::Camera::new(CameraIndex::Index(camera), any).map_err(|e| format!("Keine Webcam: {e}"))?;
     let best = cam.compatible_camera_formats().ok().and_then(|formats| {
@@ -358,14 +374,21 @@ fn open_camera(camera: u32) -> Result<nokhwa::Camera, String> {
         formats
             .into_iter()
             .filter(|f| matches!(f.format(), MJPEG | YUYV | NV12 | RAWRGB))
-            .min_by_key(|f| {
-                let pixels = f.resolution().x() as i64 * f.resolution().y() as i64;
-                (f.frame_rate() < 25, pixels > 1920 * 1080, std::cmp::Reverse(pixels), std::cmp::Reverse(f.frame_rate()))
-            })
+            .min_by_key(|f| mode_rank(f.resolution().x(), f.resolution().y(), f.frame_rate(), low_res))
     });
     if let Some(f) = best {
         let _ = cam.set_camera_requset(RequestedFormat::new::<RgbFormat>(RequestedFormatType::Exact(f)));
     }
+    // In low light many webcams halve their frame rate for a longer exposure, and with it how
+    // often the face moves (15 instead of 30 times a second). The darker image at the full rate
+    // tracks fine, so that is the default (panel switch). V4L2_CID_EXPOSURE_AUTO_PRIORITY; it
+    // stays on the camera until replugged. A camera without the control just refuses.
+    #[cfg(target_os = "linux")]
+    {
+        use nokhwa::utils::{ControlValueSetter, KnownCameraControl};
+        let _ = cam.set_camera_control(KnownCameraControl::Other(0x009a_0903), ControlValueSetter::Boolean(long_exposure));
+    }
+    let _ = long_exposure;
     cam.open_stream().map_err(|e| format!("Keine Webcam: {e}"))?;
     Ok(cam)
 }
@@ -527,8 +550,9 @@ fn anchors() -> Vec<Vec2> {
 /// so the eyes are level (MediaPipe's face_detection_to_roi settings).
 /// Presence MediaPipe is trusted at on its own (also needed for a fresh detection).
 const DETECT_PRESENCE: f32 = 0.5;
-/// `AVATAR_TRACE=1`: one line per camera frame on stderr, to see where tracking breaks.
-static TRACE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("AVATAR_TRACE").is_some());
+/// `AVATAR_TRACE=1`: one line per camera frame on stderr, to see where tracking breaks, and
+/// every 2 s how often the face on the model changes.
+pub static TRACE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("AVATAR_TRACE").is_some());
 /// Below that it is unsure, typically at steep angles: its landmarks are still used if the
 /// optical flow agrees with them (down to MIN_PRESENCE), or alone if there is no flow and
 /// the previous frame already had a face here (down to TRACK_PRESENCE).
@@ -680,6 +704,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn camera_mode_choice() {
+        let modes = [(3840, 2160, 30), (1920, 1080, 30), (1920, 1080, 5), (1280, 720, 60), (1280, 720, 30), (640, 480, 30)];
+        let pick = |low_res| *modes.iter().min_by_key(|&&(w, h, fps)| mode_rank(w, h, fps, low_res)).unwrap();
+        assert_eq!(pick(false), (1920, 1080, 30));
+        assert_eq!(pick(true), (1280, 720, 30));
+    }
+
+    #[test]
     fn anchor_count_matches_model() {
         assert_eq!(anchors().len(), 896);
     }
@@ -810,7 +842,7 @@ mod tests {
 #[test]
 #[ignore]
 fn replay_recording() {
-    let shared = spawn(0, false);
+    let shared = spawn(0, false, false, false);
     while !shared.lock().unwrap().error {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
@@ -824,7 +856,7 @@ fn replay_recording() {
 #[test]
 #[ignore]
 fn webcam() {
-    let shared = spawn(0, false);
+    let shared = spawn(0, false, false, false);
     let start = std::time::Instant::now();
     let (mut frames, mut faces, mut steep, mut last) = (0, 0, 0, None::<*const Tracked>);
     let (mut prev, mut deltas) = (None::<Quat>, Vec::new());
@@ -882,12 +914,44 @@ fn switching_camera_releases_it() {
         }
         panic!("no frame within 15 s");
     };
-    let a = spawn(first, false);
+    let a = spawn(first, false, false, false);
     running(&a);
     let weak = Arc::downgrade(&a);
     drop(a);
-    let b = spawn(first, false);
+    let b = spawn(first, false, false, false);
     running(&b);
     std::thread::sleep(std::time::Duration::from_secs(2));
     assert!(weak.upgrade().is_none(), "the old tracker thread is still running");
+}
+
+/// Where a camera frame's time goes, stage by stage, on a synthetic face (no webcam):
+/// `cargo test --release bench_stages -- --ignored --nocapture`. Pin it to one core
+/// (`taskset -c 0 ...`) for what a busy low-end machine has left.
+#[cfg(test)]
+#[test]
+#[ignore]
+fn bench_stages() {
+    let skin = |x: Vec3| [0.5 + 0.3 * (x.x * 2.1).sin(), 0.45 + 0.3 * (x.y * 1.7).sin(), 0.4 + 0.3 * (x.x * 0.9 + x.y * 1.3).cos()];
+    let (frame, lm, head) = crate::testface::render(Quat::from_rotation_y(0.3), skin);
+    let (detector, landmarker) = (load(DETECTOR).unwrap(), load(LANDMARKER).unwrap());
+    let roi = roi_from_landmarks(&lm);
+    let whole = Roi { center: Vec2::new(320.0, 240.0), size: 640.0, angle: 0.0 };
+    let cfg = crate::config::Calibration::default();
+    let time = |name: &str, n: u32, f: &mut dyn FnMut()| {
+        f();
+        let t = std::time::Instant::now();
+        for _ in 0..n {
+            f();
+        }
+        println!("{name:<28} {:7.2} ms", t.elapsed().as_secs_f64() * 1e3 / n as f64);
+    };
+    time("crop 256", 200, &mut || drop(std::hint::black_box(crop(&frame, roi, 256, 0.0, 1.0))));
+    time("landmarks (crop + model)", 100, &mut || drop(std::hint::black_box(landmarks_in(&landmarker, &frame, roi))));
+    time("detect (crop + model)", 100, &mut || { std::hint::black_box(detect(&detector, &anchors(), &frame, whole)); });
+    let (mut pose, mut shapes, mut now) = (OneEuro::pose(), OneEuro::shapes(), std::time::Instant::now());
+    time("filters + head pose", 500, &mut || {
+        now += std::time::Duration::from_millis(33);
+        std::hint::black_box((head_pose(&pose.apply(&lm, now)), shapes.apply(&lm, now)));
+    });
+    time("eyes + mouth (wall)", 100, &mut || drop(std::hint::black_box(crate::compose::features(&frame, &lm, Some(head), &cfg))));
 }

@@ -107,20 +107,38 @@ fn main() {
     let mut app = App::new();
     app.insert_resource(ClearColor(Color::NONE));
     // 60 fps is plenty: the camera delivers 30, OBS records 30/60. Uncapped, Bevy renders at the
-    // monitor's rate (120+ Hz) for nothing. Mouse moves over the window still wake it early.
-    let tick = bevy::winit::UpdateMode::reactive_low_power(std::time::Duration::from_secs_f64(1.0 / 60.0));
+    // monitor's rate (120+ Hz) for nothing. Window events must not wake it early: dragging the
+    // window's edge sends up to 1000 sizes a second, each got its own frame, and the compositor
+    // shows queued frames one per refresh, so the window trailed the mouse and froze in between.
+    let tick = bevy::winit::UpdateMode::Reactive {
+        wait: std::time::Duration::from_secs_f64(1.0 / 60.0),
+        react_to_device_events: false,
+        react_to_user_events: true,
+        react_to_window_events: false,
+    };
+    // Without a redraw request Bevy runs an update only on every second tick (30 a second).
+    app.add_systems(Update, |mut redraw: MessageWriter<bevy::window::RequestRedraw>| {
+        redraw.write(bevy::window::RequestRedraw);
+    });
     app.insert_resource(bevy::winit::WinitSettings { focused_mode: tick, unfocused_mode: tick });
     if mouse {
         app.add_plugins(DefaultPlugins.set(window("avatar-rs mouse", 285, 421)).disable::<bevy::audio::AudioPlugin>());
         mouse::plugin(&mut app);
     } else {
         let assets = AssetPlugin { unapproved_path_mode: bevy::asset::UnapprovedPathMode::Allow, ..default() };
-        app.add_plugins(DefaultPlugins.set(window("avatar-rs", args.width + if args.mesh { avatar::MESH_VIEW_W } else { 0 }, args.height)).set(assets).disable::<bevy::audio::AudioPlugin>())
+        let config = config::Config::load();
+        // Panel choice: the integrated GPU, so the dedicated one stays with the game. The
+        // default (and WGPU_POWER_PREF) is read by WgpuSettings::default().
+        let mut gpu = bevy::render::settings::WgpuSettings::default();
+        if config.integrated_gpu {
+            gpu.power_preference = bevy::render::settings::PowerPreference::LowPower;
+        }
+        let render = bevy::render::RenderPlugin { render_creation: gpu.into(), ..default() };
+        app.add_plugins(DefaultPlugins.set(window("avatar-rs", args.width + if args.mesh { avatar::MESH_VIEW_W } else { 0 }, args.height)).set(assets).set(render).disable::<bevy::audio::AudioPlugin>())
             .add_plugins(bevy_egui::EguiPlugin::default());
         // The avatar picks the UI's camera itself (see avatar::setup).
         app.insert_resource(bevy_egui::EguiGlobalSettings { auto_create_primary_context: false, ..default() });
         avatar::plugin(&mut app);
-        let config = config::Config::load();
         // Global hotkeys must be set up on the main thread before the event loop starts.
         app.insert_resource(avatar::Actions(std::sync::Mutex::new(hotkeys::spawn(config.hotkeys.clone()))));
         app.insert_resource(avatar::ObsOut(obs::spawn(config.obs.clone())));

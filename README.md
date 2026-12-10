@@ -139,8 +139,11 @@ directly through evdev, so they work under Wayland and while another app has foc
 
 ## Tips
 
-- **Avatar stutters in low light?** Many webcams halve their frame rate then:
-  `v4l2-ctl -d /dev/video0 -c exposure_dynamic_framerate=0`
+- **Image too dark in low light?** On Linux avatar-rs stops the webcam from halving its frame rate in low light:
+  the face stays smooth (30 instead of 15 updates a second), the image gets darker. "Volle Bildrate bei wenig
+  Licht" in the panel switches that off.
+- **Slow machine?** "Kamera in 720p" in the panel opens the webcam at 720p instead of 1080p: decoding its
+  images costs about half the CPU, eyes and mouth get a little softer.
 
 ## Development
 
@@ -152,7 +155,7 @@ cargo test --release tracker::webcam -- --ignored --nocapture   # live check wit
 
 | Variable | Effect |
 |---|---|
-| `AVATAR_TRACE=1` | one line per camera frame on stderr, to see where tracking breaks |
+| `AVATAR_TRACE=1` | one line per camera frame on stderr, to see where tracking breaks, and every 2 s the render ticks, tracked camera frames and face updates per second (the lowest is the limit) |
 | `AVATAR_RECORD=dir` | saves every camera frame as a JPEG |
 | `AVATAR_REPLAY=dir` | plays a recording back instead of the camera |
 | `AVATAR_SCREENSHOT=out.png` | screenshot after 90 frames, then exit (`AVATAR_SCREENSHOT_FRAME=n`) |

@@ -86,8 +86,10 @@ pub struct Calibration {
 }
 
 impl Default for Calibration {
-    /// Grenade framing from the original avatar.html; face layout retuned for the
-    /// proportional mode (tight masks, natural spacing, calmer turns).
+    /// Grenade framing from the original avatar.html. The face is laid out like the design
+    /// mockup for the pickle: eyes cut close, with a narrow rim of skin that fades out softly
+    /// and bare figure between them, the mouth 0.9 eye distances wide and half an eye distance
+    /// below the eye line, nearly flat and unlit.
     fn default() -> Self {
         Self {
             version: VERSION,
@@ -112,22 +114,22 @@ impl Default for Calibration {
             face_scale: 1.3,
             spacing: 0.8,
             flatten: 0.6,
-            relief: 1.0,
-            shading: 0.5,
+            relief: 0.15,
+            shading: 0.0,
             eye_x: 0.0,
             eye_y: 0.0,
             mouth_x: 0.0,
-            mouth_y: 0.0,
-            eye_size: 1.5,
+            mouth_y: 0.16,
+            eye_size: 1.4,
             eye_bulge: 0.0,
             eye_round: 0.0,
             mouth_size: 1.25,
-            eye_margin: 1.20,
-            mouth_margin: 1.16,
-            eye_dilation: 1.15,
-            mouth_dilation: 1.06,
-            eye_softness: 0.42,
-            mouth_softness: 0.32,
+            eye_margin: 1.05,
+            mouth_margin: 1.05,
+            eye_dilation: 2.6,
+            mouth_dilation: 1.25,
+            eye_softness: 0.95,
+            mouth_softness: 0.85,
         }
     }
 }
@@ -215,7 +217,7 @@ pub const PANEL: &[(&str, &[(&str, &[Setting])])] = {
         ]),
         ("Feinschnitt", &[
             ("Augen-Ausschnitt", &[
-                slider("eyeDilation", "Rand", "Wie viel Haut um das Auge mit ausgeschnitten wird.", 1.0, 2.2, Extra),
+                slider("eyeDilation", "Rand", "Wie viel Haut um das Auge mit ausgeschnitten wird.", 1.0, 5.0, Extra),
                 slider("eyeMargin", "Spielraum", "Luft zwischen Ausschnitt und Bildkante. Mehr verhindert abgeschnittene Ränder.", 1.0, 2.0, Extra),
                 slider("eyeSoftness", "Weiche Kante", "Wie weich der Ausschnitt in die Figur übergeht.", 0.0, 0.95, Percent),
             ]),
@@ -331,7 +333,7 @@ pub struct Rest {
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
-#[serde(default)]
+#[serde(default, rename_all = "camelCase")]
 pub struct Config {
     pub calibration: BTreeMap<String, Calibration>,
     /// Rest pose measured while looking straight at the camera. Depends on where the webcam
@@ -347,6 +349,12 @@ pub struct Config {
     pub camera: Option<String>,
     /// Serve the avatar as an OBS browser source (panel switch, or `--serve`).
     pub serve: bool,
+    /// Let the webcam halve its frame rate in low light (brighter image, the face at 15 fps).
+    pub long_exposure: bool,
+    /// Open the webcam at 720p at most: about half the decoding work, softer eyes and mouth.
+    pub camera_720p: bool,
+    /// Render on the integrated GPU and leave the dedicated one to the game. Read at start.
+    pub integrated_gpu: bool,
     /// Why the file on disk could not be used, for the panel to show. Not saved.
     #[serde(skip)]
     pub problem: Option<String>,
