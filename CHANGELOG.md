@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.0](https://github.com/marcomaiermm/avatar-rs/compare/v0.2.0...v0.3.0) (2026-12-10)
+
+
+### Features
+
+* lighter tracking, camera and GPU switches, smooth window resize ([#6](https://github.com/marcomaiermm/avatar-rs/issues/6)) ([d05bcd7](https://github.com/marcomaiermm/avatar-rs/commit/d05bcd7759c51cb58c9b271e909225a3ac727736))
+
 ## [0.2.0](https://github.com/marcomaiermm/avatar-rs/compare/v0.1.0...v0.2.0) (2026-11-05)
 
 
