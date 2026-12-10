@@ -385,7 +385,7 @@ pub fn new_state(args: Args, mut config: Config) -> Avatar {
     // Debug mode skips the webcam entirely: it only checks the model's composition and turn.
     // `--camera`, else the one picked in the panel (by name), else the first.
     let camera = args.camera.or_else(|| tracker::cameras().into_iter().find(|c| Some(&c.1) == config.camera.as_ref()).map(|c| c.0)).unwrap_or(0);
-    let tracker = (!args.debug).then(|| tracker::spawn(camera, args.mesh));
+    let tracker = (!args.debug).then(|| tracker::spawn(camera, args.mesh, config.long_exposure, config.camera_720p));
     // A remembered figure whose file is gone falls back to the sphere instead of nothing.
     let model = args.model.clone().or(config.model.clone()).filter(|m| m == SPHERE || std::path::Path::new(m).exists()).unwrap_or_else(|| SPHERE.into());
     let args_debug = args.debug;
@@ -673,6 +673,7 @@ fn track(
     mut images: ResMut<Assets<Image>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    mut fps: Local<(u32, u32, u32, usize, f32)>,
 ) {
     let cfg = avatar.calibration().clone();
     let now = time.elapsed_secs();
@@ -776,13 +777,27 @@ fn track(
     };
     // Start on the newest tracker frame once the previous one is done (the render loop runs
     // faster than the camera); the patches update when it lands, a frame or so later.
+    // The finished one is taken first, so the next starts in this same tick: started a tick
+    // later, the face only ever updated every other tick.
+    let done = avatar.job.take_if(|j| j.is_finished());
     let id = Arc::as_ptr(&tracked) as usize;
     if avatar.job.is_none() && (id != avatar.shown_frame || avatar.debug_face.is_some()) {
         avatar.shown_frame = id;
         let (surface, cfg) = (avatar.surface.clone(), cfg.clone());
         avatar.job = Some(bevy::tasks::AsyncComputeTaskPool::get().spawn(async move { compose_patches(&tracked, &surface, &cfg) }));
     }
-    let Some(job) = avatar.job.take_if(|j| j.is_finished()) else { return };
+    // AVATAR_TRACE: how often the face on the model really changes, next to what the render
+    // loop and the camera (through the tracker) deliver: the lowest of the three is the limit.
+    if *tracker::TRACE {
+        let (ticks, frames, faces, last, since) = *fps;
+        *fps = (ticks + 1, frames + (id != last) as u32, faces + done.is_some() as u32, id, since);
+        if now - since >= 2.0 {
+            let per_s = |n: u32| n as f32 / (now - since);
+            eprintln!("trace: {:.0} ticks/s, {:.0} tracked frames/s, {:.0} face updates/s", per_s(fps.0), per_s(fps.1), per_s(fps.2));
+            *fps = (0, 0, 0, id, now);
+        }
+    }
+    let Some(job) = done else { return };
     let Some(baked) = bevy::tasks::block_on(job) else {
         hide(&mut visibility);
         return;
@@ -1075,6 +1090,8 @@ fn panel(
     mut importing: Local<Option<std::sync::mpsc::Receiver<Option<Result<std::path::PathBuf, String>>>>>,
     mut import_error: Local<Option<String>>,
     mut cameras: Local<Option<Vec<(u32, String)>>>,
+    gpu: Option<Res<bevy::render::renderer::RenderAdapterInfo>>,
+    mut gpu_at_start: Local<Option<bool>>,
 ) -> Result {
     let ctx = contexts.ctx_mut()?;
     // Saved once the mouse is let go, not on every frame of dragging a slider (a file write
@@ -1167,7 +1184,7 @@ fn panel(
                     avatar.config.camera = Some(name(pick));
                     avatar.camera = pick;
                     // The old tracker stops by itself once dropped and releases its camera.
-                    avatar.tracker = Some(tracker::spawn(pick, avatar.args.mesh));
+                    avatar.tracker = Some(tracker::spawn(pick, avatar.args.mesh, avatar.config.long_exposure, avatar.config.camera_720p));
                     changed = true;
                 }
                 // Newly plugged-in cameras show up the next time the list is opened.
@@ -1175,6 +1192,44 @@ fn panel(
                     *cameras = Some(tracker::cameras());
                 }
             });
+            if cfg!(target_os = "linux") {
+                let mut full_rate = !avatar.config.long_exposure;
+                let help = "Viele Webcams halbieren bei wenig Licht ihre Bildrate, das Gesicht bewegt sich dann nur 15- statt 30-mal pro Sekunde. An: volle Rate, dafür ein dunkleres Bild.";
+                if ui.checkbox(&mut full_rate, "Volle Bildrate bei wenig Licht").on_hover_text(help).changed() {
+                    avatar.config.long_exposure = !full_rate;
+                    // Set when the camera is opened: the tracker starts again on the same one.
+                    avatar.tracker = Some(tracker::spawn(avatar.camera, avatar.args.mesh, !full_rate, avatar.config.camera_720p));
+                    changed = true;
+                }
+            }
+            let help = "Öffnet die Webcam mit höchstens 720p statt 1080p: das Dekodieren der Bilder kostet etwa halb so viel CPU, Augen und Mund werden etwas unschärfer.";
+            if ui.checkbox(&mut avatar.config.camera_720p, "Kamera in 720p (weniger CPU-Last)").on_hover_text(help).changed() {
+                avatar.tracker = Some(tracker::spawn(avatar.camera, avatar.args.mesh, avatar.config.long_exposure, avatar.config.camera_720p));
+                changed = true;
+            }
+        }
+        // Which GPU renders is decided when the app starts (main.rs).
+        let started = *gpu_at_start.get_or_insert(avatar.config.integrated_gpu);
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("Grafikkarte").strong());
+            let name = |integrated: bool| if integrated { "Integrierte Grafik (sparsam)" } else { "Eigene Grafikkarte (Leistung)" };
+            let help = format!(
+                "Für Rechner mit zwei Grafikkarten: Die integrierte lässt die eigene Grafikkarte ganz dem Spiel. Gerade aktiv: {}.",
+                gpu.as_ref().map_or("unbekannt", |g| g.name.as_str())
+            );
+            let mut integrated = avatar.config.integrated_gpu;
+            egui::ComboBox::from_id_salt("gpu").selected_text(name(integrated)).width(200.0).show_ui(ui, |ui| {
+                for i in [false, true] {
+                    ui.selectable_value(&mut integrated, i, name(i));
+                }
+            }).response.on_hover_text(help);
+            if integrated != avatar.config.integrated_gpu {
+                avatar.config.integrated_gpu = integrated;
+                changed = true;
+            }
+        });
+        if avatar.config.integrated_gpu != started {
+            ui.label(egui::RichText::new("Gilt ab dem nächsten Start.").small().color(ui.visuals().weak_text_color()));
         }
         ui.horizontal(|ui| {
             let (rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 18.0), egui::Sense::hover());

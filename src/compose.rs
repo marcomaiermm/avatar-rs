@@ -34,7 +34,11 @@ pub const FOV_DEG: f32 = 35.0;
 
 /// Texture side of each feature. The crop box is stretched into it; the patch on the model
 /// carries the real aspect, so this only sets resolution.
-pub const TEX: u32 = 256;
+/// 128 is over twice what the window shows (an eye is ~55 px wide at 512x512); 256 cost four
+/// times the CPU for nothing visible.
+// ponytail: fixed; goes soft once an eye is wider than this on screen (window above ~1000 px
+// high), scale it with the window then.
+pub const TEX: u32 = 128;
 
 /// Model units per eye-centre distance at face_scale 1: outer corners span 0.42, and the
 /// canonical face's corner span is 1.41 eye-centre distances.
@@ -45,6 +49,11 @@ const EYE_CENTERS_CM: f32 = 6.30;
 /// 3 x 1.1 cm, lips 4.9 cm wide and up to ~4.5 cm tall when open. The box does not follow
 /// the live contour (that jittered the patch size); only the mask inside it moves.
 const EYE_BOX: Vec2 = Vec2::new(2.96, 1.51);
+/// The most skin (cm) an eye's cutout takes above and below the lids.
+const EYE_LID: f32 = 0.55;
+/// Extra skin (cm) below an eye: the lid landmarks sit a little high on a wide-open eye, and
+/// down there is no brow to keep out.
+const EYE_UNDER: f32 = 0.15;
 const MOUTH_BOX: Vec2 = Vec2::new(4.91, 4.54);
 
 /// Outward direction of each feature on the canonical face, for the whole-feature fade:
@@ -138,23 +147,30 @@ pub fn features(frame: &Frame, landmarks: &[Vec3], head: Option<Head>, cfg: &Cal
         // feature, but now even all round.
         let canonical: Vec<Vec2> = ring.iter().map(|&i| Vec3::from(VERTICES[i]).truncate()).collect();
         let border = (dilation - 1.0) * 0.5 * (bounds(&canonical).1.y - bounds(&canonical).0.y);
-        let contour = grow(&ring.iter().map(|&i| shape[i]).collect::<Vec<_>>(), border);
+        // An eye's border stops growing up and down at EYE_LID and only widens from there:
+        // the brow sits right above it, and wide is what lets the two eyes meet over the nose.
+        let border = Vec2::new(border, if normal != Vec3::Z { border.min(EYE_LID) } else { border });
+        let under = if normal != Vec3::Z { border.y.min(EYE_UNDER) } else { 0.0 };
+        let contour = grow(&ring.iter().map(|&i| shape[i]).collect::<Vec<_>>(), border, under);
         let (lo, hi) = bounds(&contour);
         let centre = (lo + hi) * 0.5;
         let placed = {
-            let (lo, hi) = bounds(&grow(&ring.iter().map(|&i| frontal[i]).collect::<Vec<_>>(), border));
+            let (lo, hi) = bounds(&grow(&ring.iter().map(|&i| frontal[i]).collect::<Vec<_>>(), border, under));
             (lo + hi) * 0.5
         };
-        // Fixed box; grows only if the contour would otherwise be clipped (a huge yawn).
-        let box_size = (box_cm * dilation).max(hi - lo) * margin;
+        // Fixed box; grows only if the contour would otherwise be clipped (a huge yawn). The
+        // border is added, not multiplied in: a wide one left the eye a fifth of the texture.
+        let box_size = (box_cm + 2.0 * border).max(hi - lo) * margin;
         let at = (placed - mid) * model_per_cm * cfg.spacing;
         // The soft edge follows the feature as it is now, not the box sized for a wide-open
         // mouth: on closed lips (~1 cm tall) that edge ate half the lip and blurred it. Even
         // all round, from the height: one from the width blurred the corners away.
         let slot = if normal == Vec3::Z { 2 } else { (normal.x > 0.0) as usize };
-        let feather = Vec2::splat((hi - lo).min(box_size).y * softness * 0.18);
-        let mut rgba = texture(frame, landmarks, shape, &head, (centre, box_size), (&contour, feather), normal != Vec3::Z, slot, cfg, gain);
+        // Where an eye's border is wider than tall, so is its soft edge: the skin towards the
+        // nose fades out all the way instead of sitting there as a bright block.
+        let feather = (hi - lo).min(box_size).y * softness * 0.18 * Vec2::new(if border.y > 0.0 { border.x / border.y } else { 1.0 }, 1.0);
         let eye = normal != Vec3::Z;
+        let mut rgba = texture(frame, landmarks, shape, &head, (centre, box_size), (&contour, feather), eye, slot, cfg, gain);
         let depth: &[f32] = if eye { &CANONICAL_Z } else { &MOUTH_Z };
         let relief = relief(shape, depth, ring, eye, &contour, (centre, box_size), cfg.mirror)
             .into_iter()
@@ -201,16 +217,11 @@ pub fn features(frame: &Frame, landmarks: &[Vec3], head: Option<Head>, cfg: &Cal
     };
     // Eye x offset is symmetric: positive pushes both apart. Mirror decides which is which.
     let eye = |subject_side: f32| Vec2::new(cfg.eye_x * subject_side * side * -1.0, cfg.eye_y);
-    // One thread each: ~7 ms per feature would otherwise stall the render loop.
-    let (one, frontal, flat) = (&one, &frontal, &flat);
-    Some(std::thread::scope(|s| {
-        [
-            s.spawn(move || one(RIGHT_EYE, frontal, RIGHT_EYE_NORMAL, EYE_BOX, cfg.eye_dilation, cfg.eye_margin, cfg.eye_softness, cfg.eye_size, eye(-1.0))),
-            s.spawn(move || one(LEFT_EYE, frontal, LEFT_EYE_NORMAL, EYE_BOX, cfg.eye_dilation, cfg.eye_margin, cfg.eye_softness, cfg.eye_size, eye(1.0))),
-            s.spawn(move || one(LIPS, flat, Vec3::Z, MOUTH_BOX, cfg.mouth_dilation, cfg.mouth_margin, cfg.mouth_softness, cfg.mouth_size, Vec2::new(cfg.mouth_x, cfg.mouth_y))),
-        ]
-        .map(|h| h.join().unwrap())
-    }))
+    Some([
+        one(RIGHT_EYE, &frontal, RIGHT_EYE_NORMAL, EYE_BOX, cfg.eye_dilation, cfg.eye_margin, cfg.eye_softness, cfg.eye_size, eye(-1.0)),
+        one(LEFT_EYE, &frontal, LEFT_EYE_NORMAL, EYE_BOX, cfg.eye_dilation, cfg.eye_margin, cfg.eye_softness, cfg.eye_size, eye(1.0)),
+        one(LIPS, &flat, Vec3::Z, MOUTH_BOX, cfg.mouth_dilation, cfg.mouth_margin, cfg.mouth_softness, cfg.mouth_size, Vec2::new(cfg.mouth_x, cfg.mouth_y)),
+    ])
 }
 
 /// Your skin's brightness this frame, from forehead, cheeks and chin (rarely covered by
@@ -230,9 +241,10 @@ fn skin_luma(frame: &Frame, landmarks: &[Vec3]) -> f32 {
     y[y.len() / 2]
 }
 
-/// Grow a closed contour outward by `d`, evenly all round, so it keeps the feature's shape.
+/// Grow a closed contour outward by `d` (sideways, up and down) and its underside by `under`
+/// more, so it keeps the feature's shape.
 /// (Scaling from the centroid stretched the corners into long wings of skin.)
-fn grow(points: &[Vec2], d: f32) -> Vec<Vec2> {
+fn grow(points: &[Vec2], d: Vec2, under: f32) -> Vec<Vec2> {
     let n = points.len();
     let area: f32 = (0..n).map(|i| points[i].perp_dot(points[(i + 1) % n])).sum();
     let out = |a: Vec2, b: Vec2| -(b - a).perp().normalize_or_zero() * area.signum();
@@ -240,7 +252,8 @@ fn grow(points: &[Vec2], d: f32) -> Vec<Vec2> {
         .map(|i| {
             let (a, p, b) = (points[(i + n - 1) % n], points[i], points[(i + 1) % n]);
             // No mitre: it shot the pointed eye and mouth corners out.
-            p + (out(a, p) + out(p, b)).normalize_or_zero() * d
+            let out = (out(a, p) + out(p, b)).normalize_or_zero();
+            p + out * d + Vec2::Y * out.y.min(0.0) * under
         })
         .collect()
 }
@@ -718,7 +731,7 @@ mod tests {
     #[test]
     #[ignore]
     fn webcam_features() {
-        let shared = crate::tracker::spawn(0, false);
+        let shared = crate::tracker::spawn(0, false, false, false);
         let (start, cfg) = (std::time::Instant::now(), neutral());
         let mut last = None;
         let mut n = 0;
@@ -780,7 +793,7 @@ mod tests {
         let mut rgba: Vec<u8> = (0..t * t).flat_map(|i| if (i % t) / 8 % 2 == 0 { [255, 255, 255, 255] } else { [0, 0, 0, 255] }).collect();
         let before = rgba.clone();
         let c = Vec2::splat(t as f32 / 2.0);
-        bulge(&mut rgba, c, Vec2::splat(60.0), 0.5);
+        bulge(&mut rgba, c, Vec2::splat(48.0), 0.5);
         let row = |img: &[u8], y: usize| (0..t).map(|x| img[(y * t + x) * 4]).collect::<Vec<_>>();
         // Width of the stripe just right of the centre: 8 texels, magnified 2x in the middle.
         let stripe = |r: Vec<u8>| r[t / 2..].iter().take_while(|&&v| (v > 127) == (r[t / 2] > 127)).count();
@@ -811,10 +824,13 @@ mod tests {
     fn grow_keeps_the_shape() {
         // A long thin lens (an eye, a closed mouth) gets the same border on every side.
         let lens: Vec<Vec2> = (0..16).map(|i| i as f32 / 16.0 * std::f32::consts::TAU).map(|a| Vec2::new(3.0 * a.cos(), 0.5 * a.sin())).collect();
-        let (lo, hi) = bounds(&grow(&lens, 0.2));
+        let (lo, hi) = bounds(&grow(&lens, Vec2::splat(0.2), 0.0));
         assert!((hi.x - 3.2).abs() < 0.05 && (hi.y - 0.7).abs() < 0.05 && (lo + hi).length() < 1e-3, "{lo} {hi}");
-        let (lo, hi) = bounds(&grow(&lens.iter().rev().copied().collect::<Vec<_>>(), 0.2));
+        let (lo, hi) = bounds(&grow(&lens.iter().rev().copied().collect::<Vec<_>>(), Vec2::splat(0.2), 0.0));
         assert!((hi.x - 3.2).abs() < 0.05 && (lo.y + 0.7).abs() < 0.05, "either winding");
+        let (lo, hi) = bounds(&grow(&lens, Vec2::new(0.8, 0.2), 0.3));
+        assert!((hi.x - 3.8).abs() < 0.05 && (hi.y - 0.7).abs() < 0.05, "wider than tall: {hi}");
+        assert!((lo.y + 1.0).abs() < 0.05, "more below: {lo}");
     }
 
     #[test]
